@@ -8,6 +8,9 @@ import json
 import time
 import os
 import select
+import codecs
+import queue
+import threading
 import re
 import subprocess
 import http.client
@@ -458,6 +461,9 @@ def should_refresh_quota(data: dict, cache: dict) -> bool:
 
 def refresh_quota_if_needed(data: dict) -> dict:
     cache = read_json_file(QUOTA_CACHE_FILE)
+    if os.name == "nt":
+        # Native Windows uses payload quota or the manual /usage cache.
+        return cache
     if should_refresh_quota(data, cache):
         live_cache = fetch_live_quota_cache(data.get("email") or "")
         if live_cache:
@@ -842,6 +848,61 @@ def render(data: dict) -> str:
 
 
 # ── Main loop ──────────────────────────────────────────────────────────────────
+def windows_chunks(stream, timeout=1.0):
+    """Yield UTF-8 input, or None after an idle interval, for Windows pipes."""
+    chunks = queue.Queue(maxsize=16)
+
+    def read():
+        decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+        try:
+            while raw := stream.read1(8192):
+                if chunk := decoder.decode(raw):
+                    chunks.put(chunk)
+            if tail := decoder.decode(b"", final=True):
+                chunks.put(tail)
+        except OSError:
+            pass
+        finally:
+            chunks.put("")
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        try:
+            chunk = chunks.get(timeout=timeout)
+        except queue.Empty:
+            yield None
+            continue
+        if not chunk:
+            return
+        yield chunk
+
+
+def run_windows(stream):
+    decoder = json.JSONDecoder()
+    buffer = ""
+    last_data = None
+    last_redraw = 0.0
+
+    for chunk in windows_chunks(stream):
+        if chunk is not None:
+            buffer = (buffer + chunk).lstrip()
+            while buffer:
+                try:
+                    data, end = decoder.raw_decode(buffer)
+                except json.JSONDecodeError:
+                    break
+                buffer = buffer[end:].lstrip()
+                if isinstance(data, dict) and "model" in data:
+                    # Preserve the summary used by the /usage fallback, not raw payloads.
+                    write_status_state(data)
+                    last_data = data
+                    print(render(data), flush=True)
+                    last_redraw = time.monotonic()
+        elif last_data and time.monotonic() - last_redraw >= 10.0:
+            print(render(last_data), flush=True)
+            last_redraw = time.monotonic()
+
+
 def main():
     decoder = json.JSONDecoder()
     buffer  = ""
@@ -891,4 +952,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.name == "nt":
+        sys.stdout.reconfigure(encoding="utf-8")
+        run_windows(sys.stdin.buffer)
+    else:
+        main()

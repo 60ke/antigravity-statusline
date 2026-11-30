@@ -40,6 +40,36 @@ The installer:
 - updates `~/.gemini/antigravity-cli/settings.json`
 - preserves all unrelated settings
 
+### Windows (PowerShell 7)
+
+Install [Python 3.10+](https://www.python.org/downloads/windows/) with the
+`py` launcher on PATH, then run from this checkout:
+
+```powershell
+py -3 .\setup-windows.py install
+```
+
+Restart `agy.exe`. The launcher uses Windows-native paths and does not
+require Bash; [Antigravity runs the configured command through `cmd /c`](https://antigravity.google/docs/cli-settings).
+If your Python installation exposes only `python` on PATH, run
+`python .\setup-windows.py install --launcher python` instead.
+
+To remove the Windows installation from this checkout, run
+`py -3 .\setup-windows.py uninstall` (or use `python`). The command
+only removes the matching Windows status line entry and files. The installer
+and uninstaller back up existing settings before changing them; a previous
+custom status line can be restored from the install-time backup.
+
+**Windows limitations:** Not verified on a physical Windows machine or
+end-to-end with `agy.exe`. Automatic local quota discovery still uses
+Unix tooling. On Windows, quota uses the CLI payload when available, or
+the manual `/usage` cache. To refresh the cache, save the copied `/usage`
+output to a UTF-8 text file, then run (use `python` if needed):
+
+```powershell
+py -3 -X utf8 "$HOME\.antigravity\statusline-windows\agy-quota-cache.py" .\usage.txt
+```
+
 ## One-Line Install
 
 ```bash
@@ -142,6 +172,22 @@ cd antigravity-statusline
 - 把旧文件备份到 `~/.antigravity/backups/`
 - 更新 `~/.gemini/antigravity-cli/settings.json`
 - 保留所有无关配置
+
+### Windows（PowerShell 7）
+
+安装 Python 3.10 或更新版本，然后在仓库目录运行：
+
+```powershell
+py -3 .\setup-windows.py install
+```
+
+重启 `agy.exe`。不需要 Bash；若 PATH 上只有 `python`，改用
+`python .\setup-windows.py install --launcher python`。卸载执行
+`py -3 .\setup-windows.py uninstall`；安装和卸载前会备份已有设置。
+
+**尚未在 Windows 真机或 `agy.exe` 中做端到端验证。** Windows 暂不自动探测本地
+quota 接口，优先使用 CLI 输入携带的额度，也可以按上面的英文说明手动导入
+`/usage` 输出。
 
 ## 一行安装
 
