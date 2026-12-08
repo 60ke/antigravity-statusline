@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Antigravity IDE — Status Line Script
-Responsive status line with dynamic multi-line wrapping:
-model · state · context left · path · branch · quota · session tokens
-"""
-import sys
-import json
-import time
-import os
-import select
+"""Render Antigravity CLI status payloads from stdin."""
 import codecs
+import json
+import math
+import os
 import queue
-import threading
 import re
-import subprocess
-import http.client
-import ssl
 import shutil
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
 from datetime import datetime, timezone
+from pathlib import Path
 
 # ── ANSI Colors ────────────────────────────────────────────────────────────────
 RESET        = "\033[0m"
@@ -30,48 +27,76 @@ LIGHT_ORANGE = "\033[38;5;214m"
 RED          = "\033[31m"
 MAGENTA      = "\033[35m"
 CYAN         = "\033[36m"
-BLUE         = "\033[34m"
 PURPLE       = "\033[38;5;141m"
 
 # ── Responsive & Width Helpers ─────────────────────────────────────────────────
-ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)"  # OSC, e.g. title or hyperlink
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"               # CSI, including colors
+    r"|\x1b[@-Z\\-_]"
+)
 
 
 def strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
 
 
+def label(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in strip_ansi(value) if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}).strip()
+
+
+def columns(ch: str) -> int:
+    if unicodedata.category(ch) in {"Mn", "Me", "Cf"}:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in {"W", "F"} else 1
+
+
 def visible_length(text: str) -> int:
-    return len(strip_ansi(text))
+    return sum(map(columns, strip_ansi(text)))
+
+
+def fit(text: str, width: int) -> str:
+    if visible_length(text) <= width:
+        return text
+    # Preserve complete color sequences when truncating a styled segment.
+    result = []
+    used = 0
+    i = 0
+    while i < len(text):
+        escape = ANSI_ESCAPE_RE.match(text, i)
+        if escape:
+            result.append(escape.group())
+            i = escape.end()
+            continue
+        used += columns(text[i])
+        if used >= width:
+            break
+        result.append(text[i])
+        i += 1
+    return "".join(result) + "…" + RESET
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return n if math.isfinite(n) else None
 
 
 def get_terminal_width(data: dict) -> int:
-    w = data.get("terminal_width")
-    if isinstance(w, (int, float)) and w > 0:
-        return int(w)
-    w = data.get("columns")
-    if isinstance(w, (int, float)) and w > 0:
-        return int(w)
-    try:
-        return shutil.get_terminal_size().columns
-    except Exception:
-        pass
-    try:
-        return int(os.environ.get("COLUMNS", 80))
-    except Exception:
-        return 80
+    for key in ("terminal_width", "columns"):
+        width = data.get(key)
+        if type(width) is int and width > 0:
+            return width
+    return max(1, shutil.get_terminal_size().columns)
 
 
-def shorten_path(path: str, max_chars: int = 28) -> str:
-    if len(path) <= max_chars:
-        return path
-    parts = path.split(os.sep)
-    if len(parts) <= 2:
-        return path
-    shortened = parts[0] + os.sep + "…" + os.sep + os.sep.join(parts[-2:])
-    return shortened if len(shortened) < len(path) else path
-
-
+SNAPSHOT_VERSION = 2
 QUOTA_CACHE_FILE = os.environ.get(
     "AGY_QUOTA_CACHE",
     os.path.expanduser("~/.antigravity/quota-cache.json"),
@@ -84,16 +109,13 @@ STATUS_DEBUG_FILE = os.environ.get(
     "AGY_STATUS_DEBUG_FILE",
     os.path.expanduser("~/.antigravity/latest-payload.json"),
 )
-QUOTA_MAX_AGE_SECONDS = float(os.environ.get("AGY_QUOTA_MAX_AGE_SECONDS", "900"))
-QUOTA_REFRESH_INTERVAL_SECONDS = float(os.environ.get("AGY_QUOTA_REFRESH_INTERVAL_SECONDS", "30"))
-USER_STATUS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
 def format_tokens(n: int) -> str:
     if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
+        whole, fraction = divmod(round(n, -5) // 100_000, 10)
+        return f"{whole}.{fraction}M"
     if n >= 1_000:
-        return f"{n / 1_000:.0f}k"
+        return f"{round(n, -3) // 1000}k"
     return str(n)
 
 
@@ -145,336 +167,43 @@ def format_reset_time(reset_time: str) -> str:
         return ""
 
 
-_GIT_CACHE: dict[str, tuple[float, str]] = {}
-
-
-def get_git_info(cwd_raw: str) -> str:
-    if not cwd_raw:
-        return ""
-    cwd_dir = os.path.expanduser(cwd_raw)
-    if not os.path.isdir(cwd_dir):
-        return ""
-
-    now = time.time()
-    cached = _GIT_CACHE.get(cwd_dir)
-    if cached and (now - cached[0]) < 1.5:
-        return cached[1]
-
+def read_json_file(path) -> dict:
     try:
-        res = subprocess.run(
-            ["git", "-C", cwd_dir, "rev-parse", "--is-inside-work-tree", "--abbrev-ref", "HEAD"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=0.4,
-        )
-        if res.returncode != 0:
-            _GIT_CACHE[cwd_dir] = (now, "")
-            return ""
-
-        lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if not lines or lines[0] != "true":
-            _GIT_CACHE[cwd_dir] = (now, "")
-            return ""
-
-        branch = lines[1] if len(lines) > 1 else ""
-        if not branch or branch == "HEAD":
-            rev = subprocess.run(
-                ["git", "-C", cwd_dir, "rev-parse", "--short", "HEAD"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=0.3,
-            )
-            short_hash = rev.stdout.strip()
-            branch = f":{short_hash}" if rev.returncode == 0 and short_hash else "detached"
-
-        # Check for uncommitted or untracked changes
-        status_res = subprocess.run(
-            ["git", "-C", cwd_dir, "status", "--porcelain"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=0.4,
-        )
-        is_dirty = bool(status_res.returncode == 0 and status_res.stdout.strip())
-
-        dirty_indicator = f"{YELLOW}*{RESET}" if is_dirty else ""
-        display = f"{MAGENTA} {branch}{RESET}{dirty_indicator}"
-
-        _GIT_CACHE[cwd_dir] = (now, display)
-        return display
-    except Exception:
-        _GIT_CACHE[cwd_dir] = (now, "")
-        return ""
-
-
-def extract_arg(command_line: str, name: str) -> str:
-    match = re.search(rf"{re.escape(name)}(?:=|\s+)([^\s\"']+|\"[^\"]+\"|'[^']+')", command_line)
-    if not match:
-        return ""
-    return match.group(1).strip("\"'")
-
-
-def find_server_candidates() -> list[dict]:
-    try:
-        ps = subprocess.check_output(["ps", "auxww"], text=True, timeout=1.5)
-    except Exception:
-        return []
-
-    candidates = []
-    for line in ps.splitlines():
-        lower = line.lower()
-        is_cli = re.search(r"\bagy(\s|$)", line) is not None
-        is_language_server = "language_server" in lower
-        if not is_cli and not is_language_server:
-            continue
-        parts = line.split(None, 10)
-        if len(parts) < 11:
-            continue
-        try:
-            pid = int(parts[1])
-        except ValueError:
-            continue
-        token = extract_arg(parts[10], "--csrf_token")
-        score = 10
-        if is_cli:
-            score += 40
-        if is_language_server:
-            score += 20
-        if token:
-            score += 10
-        if "/applications/antigravity.app" in lower:
-            score -= 10
-        candidates.append({
-            "pid": pid,
-            "csrf_token": token,
-            "score": score,
-            "kind": "cli" if is_cli else "language_server",
-        })
-
-    return sorted(candidates, key=lambda x: x["score"], reverse=True)
-
-
-def get_listening_ports(pid: int) -> list[int]:
-    try:
-        out = subprocess.check_output(
-            ["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"],
-            text=True,
-            timeout=1.5,
-        )
-    except Exception:
-        return []
-
-    ports = []
-    for match in re.finditer(r":(\d+)\s+\(LISTEN\)", out):
-        port = int(match.group(1))
-        if port not in ports:
-            ports.append(port)
-    return sorted(ports)
-
-
-def request_user_status(port: int, csrf_token: str, use_https: bool) -> dict:
-    body = json.dumps({
-        "metadata": {
-            "ideName": "antigravity",
-            "extensionName": "antigravity",
-            "locale": "en",
-        }
-    })
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Connect-Protocol-Version": "1",
-    }
-    if csrf_token:
-        headers["X-Codeium-Csrf-Token"] = csrf_token
-    if use_https:
-        conn = http.client.HTTPSConnection(
-            "127.0.0.1",
-            port,
-            timeout=2,
-            context=ssl._create_unverified_context(),
-        )
-    else:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-    conn.request("POST", USER_STATUS_PATH, body, headers)
-    res = conn.getresponse()
-    raw = res.read().decode("utf-8", "replace")
-    if res.status < 200 or res.status >= 300:
-        raise RuntimeError(f"HTTP {res.status}")
-    return json.loads(raw)
-
-
-def parse_user_status_quota(response: dict) -> dict:
-    user_status = response.get("userStatus", {})
-    plan_status = user_status.get("planStatus", {})
-    plan_info = plan_status.get("planInfo", {})
-    cascade = user_status.get("cascadeModelConfigData", {})
-    models = {}
-
-    for model in cascade.get("clientModelConfigs", []) or []:
-        quota_info = model.get("quotaInfo") or {}
-        if "remainingFraction" not in quota_info:
-            continue
-        label = model.get("label") or model.get("modelOrAlias", {}).get("model") or "Unknown"
-        remaining = max(0.0, min(100.0, float(quota_info.get("remainingFraction", 0)) * 100))
-        entry = {
-            "name": label,
-            "remaining_percentage": remaining,
-            "source": "local_language_server",
-        }
-        reset_time = quota_info.get("resetTime")
-        if reset_time:
-            entry["reset_time"] = reset_time
-            entry["refreshes_in"] = format_reset_time(reset_time)
-        models[normalize_model_name(label)] = entry
-
-    return {
-        "timestamp": time.time(),
-        "source": "local_language_server",
-        "scope": {
-            "email": user_status.get("email") or "",
-            "plan_tier": plan_info.get("planName") or "",
-        },
-        "models": models,
-    }
-
-
-def fetch_live_quota_cache(expected_email: str = "") -> dict:
-    fallback = {}
-    expected = (expected_email or "").lower()
-
-    for process_info in find_server_candidates():
-        ports = get_listening_ports(process_info["pid"])
-        for port in ports:
-            for use_https in (True, False):
-                try:
-                    response = request_user_status(
-                        port,
-                        process_info.get("csrf_token", ""),
-                        use_https,
-                    )
-                    cache = parse_user_status_quota(response)
-                    if not cache.get("models"):
-                        continue
-                    cache["source_process"] = process_info.get("kind", "")
-                    cache["source_port"] = port
-                    email = str(cache.get("scope", {}).get("email", "")).lower()
-                    if expected and email == expected:
-                        return cache
-                    if not fallback:
-                        fallback = cache
-                except Exception:
-                    continue
-    return fallback
-
-
-def read_json_file(path: str) -> dict:
-    try:
-        with open(path, "r") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        with open(path, encoding="utf-8-sig") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, RecursionError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
-def write_json_atomic(path: str, payload: dict) -> None:
-    tmp_path = f"{path}.{os.getpid()}.tmp"
+def write_json_atomic(path, payload: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-        except Exception:
-            pass
-
-
-def write_quota_cache(cache: dict) -> None:
-    write_json_atomic(QUOTA_CACHE_FILE, cache)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+            temp = stream.name
+            json.dump(payload, stream, ensure_ascii=True, indent=2)
+            stream.write("\n")
+        os.replace(temp, target)
+    finally:
+        if temp:
+            Path(temp).unlink(missing_ok=True)
 
 
 def quota_scope(data: dict) -> dict:
-    return {
-        "email": data.get("email") or "",
-        "plan_tier": data.get("plan_tier") or "",
-    }
+    return {key: label(data.get(key)) for key in ("email", "plan_tier")}
 
 
-def write_status_state(data: dict) -> None:
-    state = quota_scope(data)
-    state["session_id"] = data.get("conversation_id") or data.get("session_id") or ""
-    model_info = data.get("model")
-    if isinstance(model_info, dict):
-        state["model"] = model_info.get("display_name") or model_info.get("displayName") or model_info.get("id") or ""
-    elif model_info is not None:
-        state["model"] = str(model_info)
-    else:
-        state["model"] = ""
-    state["timestamp"] = time.time()
-    write_json_atomic(STATUS_STATE_FILE, state)
-
-
-def write_debug_payload(data: dict) -> None:
-    write_json_atomic(STATUS_DEBUG_FILE, data)
-
-
-def scope_mismatch(cache: dict, data: dict) -> str:
-    expected = quota_scope(data)
-    actual = cache.get("scope", {})
-    if not isinstance(actual, dict):
-        return "scope"
-
-    for key, label in (
-        ("email", "account"),
-        ("plan_tier", "plan"),
-    ):
-        # CLI status JSON says "Google AI Pro"; local API says "Pro".
-        if key == "plan_tier" and expected.get(key) and actual.get(key):
-            if expected[key].lower().endswith(str(actual[key]).lower()):
-                continue
-        if expected.get(key) and actual.get(key) and actual.get(key) != expected.get(key):
-            return label
-    return ""
-
-
-def should_refresh_quota(data: dict, cache: dict) -> bool:
-    if not cache:
-        return True
-    now = time.time()
-    ts = float(cache.get("timestamp", 0) or 0)
-    if not ts or now - ts >= QUOTA_REFRESH_INTERVAL_SECONDS:
-        return True
-    state = read_json_file(STATUS_STATE_FILE)
-    current_session = data.get("conversation_id") or data.get("session_id") or ""
-    if current_session and state.get("session_id") and state.get("session_id") != current_session:
-        return True
-    if scope_mismatch(cache, data):
-        return True
-    return False
-
-
-def refresh_quota_if_needed(data: dict) -> dict:
-    cache = read_json_file(QUOTA_CACHE_FILE)
-    if os.name == "nt":
-        # Native Windows uses payload quota or the manual /usage cache.
-        return cache
-    if should_refresh_quota(data, cache):
-        live_cache = fetch_live_quota_cache(data.get("email") or "")
-        if live_cache:
-            cache = live_cache
-            write_quota_cache(cache)
-    return cache
+def save_state(data: dict) -> None:
+    scope = quota_scope(data)
+    if read_json_file(STATUS_STATE_FILE) != scope:
+        write_json_atomic(STATUS_STATE_FILE, scope)
 
 
 THIRD_PARTY_MODEL_RE = re.compile(
-    r"(?:claude|sonnet|haiku|opus|anthropic|gpt|openai|codex|deepseek|llama|mistral|qwen|grok|kimi|glm|"
-    r"(?<![a-z0-9])3p(?![a-z0-9])|(?<![a-z0-9])o[134](?:-[a-z0-9]+)?(?![a-z0-9]))",
+    r"(?<![a-z0-9])(?:claude|sonnet|haiku|opus|anthropic|gpt|openai|codex|deepseek|llama|mistral|"
+    r"qwen|grok|kimi|glm|3p|o[134])(?![a-z])",
     re.IGNORECASE,
 )
 
@@ -485,9 +214,8 @@ GENERIC_MODEL_TOKENS = {
     "5h", "weekly", "wtu", "agy",
 }
 
-WINDOW_5H_TOKENS = {"5h", "5hour", "fivehour"}
-WINDOW_WEEKLY_TOKENS = {"weekly", "7d", "7day", "sevenday"}
-WINDOW_KEY_WORDS = WINDOW_5H_TOKENS | WINDOW_WEEKLY_TOKENS | {"5", "7", "five", "seven", "hour", "day"}
+# Recognize complete window suffixes, including established spelling variants.
+WINDOW_SUFFIX = re.compile(r"(?:^|-)(5h|5-?hour|five-?hour|weekly|7d|7-?day|seven-?day)$")
 
 
 def split_tokens(text: str) -> list[str]:
@@ -499,18 +227,7 @@ def is_third_party_model(model_name: str, model_id: str = "") -> bool:
     return bool(combined and THIRD_PARTY_MODEL_RE.search(combined))
 
 
-def bucket_window_kind(key: str) -> str:
-    key_lower = (key or "").lower()
-    tokens = set(split_tokens(key_lower))
-    compact = re.sub(r"[^a-z0-9]+", "", key_lower)
-    if tokens & WINDOW_5H_TOKENS or "fivehour" in compact or "5hour" in compact:
-        return "5h"
-    if tokens & WINDOW_WEEKLY_TOKENS or "sevenday" in compact or "7day" in compact:
-        return "weekly"
-    return ""
-
-
-def parse_quota_entry(q) -> dict | None:
+def parse_quota_entry(q, elapsed_seconds=0) -> dict | None:
     if not isinstance(q, dict) or q.get("disabled"):
         return None
 
@@ -519,15 +236,15 @@ def parse_quota_entry(q) -> dict | None:
     pct = None
     amount = None
     if raw_fraction is not None:
-        try:
-            pct = max(0.0, min(100.0, float(raw_fraction) * 100.0))
-        except (TypeError, ValueError):
+        fraction = number(raw_fraction)
+        if fraction is None:
             return None
+        pct = max(0.0, min(1.0, fraction)) * 100
     elif raw_amount is not None:
-        try:
-            amount = max(0.0, float(raw_amount))
-        except (TypeError, ValueError):
+        amount = number(raw_amount)
+        if amount is None:
             return None
+        amount = max(0.0, amount)
     else:
         return None
 
@@ -538,8 +255,8 @@ def parse_quota_entry(q) -> dict | None:
         try:
             secs = int(q["reset_in_seconds"])
             if secs > 0:
-                refreshes_in = format_seconds(secs)
-        except (TypeError, ValueError):
+                refreshes_in = format_seconds(secs - elapsed_seconds)
+        except (TypeError, ValueError, OverflowError):
             pass
 
     entry = {
@@ -556,88 +273,49 @@ def parse_quota_entry(q) -> dict | None:
 def select_payload_buckets(quotas: dict, model_name: str, model_id: str = "") -> tuple[dict | None, dict | None, bool]:
     """Select (5h_bucket, weekly_bucket, saw_disabled) for the active model without cross-family leakage."""
     is_3p = is_third_party_model(model_name, model_id)
+    tokens = set(split_tokens(f"{model_name} {model_id}"))
+    if not is_3p and tokens.isdisjoint({"gemini", "orchestrator"}):
+        return None, None, False
     family = "3p" if is_3p else "gemini"
-    other_family = "gemini" if is_3p else "3p"
-
-    # Extract specific variant tokens (e.g. "argon", "neon", "opus") to match dedicated buckets first.
-    variant_tokens = [
-        tok for tok in dict.fromkeys(split_tokens(f"{model_name} {model_id}"))
-        if len(tok) >= 3 and not tok.isdigit() and tok not in GENERIC_MODEL_TOKENS
-    ]
-
-    saw_disabled = False
-
-    def pick_from_keys(keys: list[str]) -> tuple[dict | None, dict | None]:
-        nonlocal saw_disabled
-        found_5h = None
-        found_weekly = None
-        for k in keys:
-            val = quotas.get(k)
-            if not isinstance(val, dict):
-                continue
-            kind = bucket_window_kind(k)
-            if not kind:
-                continue
-            if val.get("disabled"):
-                saw_disabled = True
-                continue
-            if kind == "5h" and found_5h is None:
-                found_5h = val
-            elif kind == "weekly" and found_weekly is None:
-                found_weekly = val
-        return found_5h, found_weekly
-
-    # 1. Dedicated model-specific buckets (e.g., gemini-argon-wtu-weekly, gemini-argon-5h).
-    if variant_tokens:
-        dedicated_keys = []
-        for k in quotas:
-            key_tokens = set(split_tokens(k))
-            if other_family in key_tokens:
-                continue
-            if any(vt in key_tokens for vt in variant_tokens):
-                dedicated_keys.append(k)
-        if dedicated_keys:
-            q_5h, q_weekly = pick_from_keys(dedicated_keys)
-            if q_5h is not None or q_weekly is not None:
-                return q_5h, q_weekly, saw_disabled
-
-    # 2. Standard family buckets (gemini-5h / gemini-weekly or 3p-5h / 3p-weekly).
-    exact_keys = [
-        k for k in (
-            f"{family}-5h",
-            f"{family}-weekly",
-            f"{family}_5h",
-            f"{family}_weekly",
-        )
-        if k in quotas
-    ]
-    q_5h, q_weekly = pick_from_keys(exact_keys)
-    if q_5h is not None or q_weekly is not None:
-        return q_5h, q_weekly, saw_disabled
-
-    # 3. Any non-variant-specific key belonging strictly to the same family (e.g., gemini-five-hour).
-    family_keys = []
-    for k in quotas:
-        key_tokens = set(split_tokens(k))
-        if family not in key_tokens or other_family in key_tokens:
+    variants = {
+        token for token in tokens
+        if len(token) >= 3 and not token.isdigit() and token not in GENERIC_MODEL_TOKENS
+    }
+    # A dedicated bucket set is authoritative even when its only window is disabled.
+    dedicated = {}
+    shared = {}
+    for key, value in quotas.items():
+        if not isinstance(value, dict):
             continue
-        # Skip keys clearly scoped to a different model variant (e.g., gemini-argon-wtu-weekly for Neon).
-        extra_tokens = key_tokens - {family, "wtu"} - WINDOW_KEY_WORDS
-        if extra_tokens and not (extra_tokens & set(variant_tokens)):
+        normalized = "-".join(split_tokens(key))
+        suffix = WINDOW_SUFFIX.search(normalized)
+        if not suffix:
             continue
-        family_keys.append(k)
-    q_5h, q_weekly = pick_from_keys(family_keys)
-    return q_5h, q_weekly, saw_disabled
+        qualifiers = set(split_tokens(normalized[:suffix.start()]))
+        qualified_family = family in qualifiers
+        qualifiers -= {family, "wtu"}
+        if not qualified_family and not qualifiers:
+            continue
+        if qualifiers - variants:
+            continue
+        group = dedicated if qualifiers else shared
+        window = "5h" if suffix[1].startswith(("5", "five")) else "weekly"
+        # Prefer canonical family keys over aliases for the same window.
+        if window not in group or normalized == f"{family}-{window}":
+            group[window] = value
+    selected = dedicated or shared
+    disabled = any(q.get("disabled") is True for q in selected.values())
+    return selected.get("5h"), selected.get("weekly"), disabled
 
 
-def load_quota_for_model(model_name: str, data: dict, model_id: str = "") -> dict:
+def load_quota_for_model(model_name: str, data: dict, model_id: str = "", elapsed_seconds: int = 0) -> dict:
     """Extract quota for active model: prefer data['quota'] if present, else fallback to cache."""
     # 1. Prefer direct quota dictionary from Antigravity CLI payload
     quotas = data.get("quota")
     if isinstance(quotas, dict) and quotas:
         q_5h, q_weekly, saw_disabled = select_payload_buckets(quotas, model_name, model_id)
-        entry_5h = parse_quota_entry(q_5h)
-        entry_weekly = parse_quota_entry(q_weekly)
+        entry_5h = parse_quota_entry(q_5h, elapsed_seconds)
+        entry_weekly = parse_quota_entry(q_weekly, elapsed_seconds)
 
         if entry_5h or entry_weekly:
             result = {
@@ -665,31 +343,36 @@ def load_quota_for_model(model_name: str, data: dict, model_id: str = "") -> dic
         if saw_disabled:
             return {"disabled": True, "source": "payload"}
 
-    # 2. Fallback to cached / local language server RPC
-    cache = refresh_quota_if_needed(data)
-    if not cache:
+    email = label(data.get("email")).casefold()
+    if not email or not model_name:
         return {}
-
-    mismatch = scope_mismatch(cache, data)
-    if mismatch:
-        return {"stale": True, "reason": mismatch}
-
-    ts = float(cache.get("timestamp", 0) or 0)
-    if ts and time.time() - ts > QUOTA_MAX_AGE_SECONDS:
-        return {"stale": True, "reason": "age"}
-
-    models = cache.get("models", {})
-    if not isinstance(models, dict):
+    cache = read_json_file(QUOTA_CACHE_FILE)
+    version = cache.get("snapshot_version")
+    if type(version) is not int or version != SNAPSHOT_VERSION:
         return {}
-
-    wanted = normalize_model_name(model_name)
-    if wanted in models:
-        return models[wanted]
-
-    for key, value in models.items():
-        key_norm = normalize_model_name(key)
-        if key_norm and (key_norm in wanted or wanted in key_norm):
-            return value
+    scope = cache.get("scope")
+    if not isinstance(scope, dict) or label(scope.get("email")).casefold() != email:
+        return {}
+    plan = label(data.get("plan_tier")).casefold().removeprefix("google ai ")
+    cached_plan = label(scope.get("plan_tier")).casefold().removeprefix("google ai ")
+    if plan and cached_plan and cached_plan != plan:
+        return {}
+    ts = number(cache.get("timestamp"))
+    max_age = number(os.environ.get("AGY_QUOTA_MAX_AGE_SECONDS", "900"))
+    if ts is None or not 0 <= time.time() - ts <= (900 if max_age is None else max_age):
+        return {}
+    models = cache.get("models")
+    if isinstance(models, dict):
+        for name in (model_id, model_name):
+            key = normalize_model_name(name)
+            if not key:
+                continue
+            entry = models.get(key)
+            if not isinstance(entry, dict) or entry.get("source") != "/usage":
+                continue
+            pct = number(entry.get("remaining_percentage"))
+            if pct is not None and 0 <= pct <= 100:
+                return {"remaining_percentage": pct, "refreshes_in": label(entry.get("refreshes_in"))}
     return {}
 
 
@@ -710,250 +393,194 @@ def format_quota_window(label: str, entry: dict) -> str:
     return f"{color}{label}: {value_str}{RESET}{reset_str}"
 
 
-def render(data: dict) -> str:
-    # 1. Model
-    model_info = data.get("model")
-    model_id = ""
-    if isinstance(model_info, dict):
-        model_id = str(model_info.get("id") or "")
-        raw_name = model_info.get("display_name") or model_info.get("displayName") or model_id or "AGY"
-    elif model_info is not None:
-        raw_name = str(model_info) or "AGY"
-    else:
-        raw_name = "AGY"
-    model_display = f"{YELLOW}{BOLD}{raw_name}{RESET}"
-
-    # 2. Agent state
-    state = str(data.get("agent_state") or "idle")
-    state_colors = {
-        "working":        CYAN,
-        "tool_use":       CYAN,
-        "reviewing":      LIGHT_ORANGE,
-        "idle":           GRAY,
-        "waiting":        LIGHT_ORANGE,
-        "authenticating": YELLOW,
-        "initializing":   GRAY,
-        "error":          RED,
-    }
-    sc = state_colors.get(state, WHITE)
-    state_label = state.replace("_", " ").capitalize()
-    state_display = f"{sc}{state_label}{RESET}"
-
-    # 3. Context window
-    cw = data.get("context_window")
-    if not isinstance(cw, dict):
-        cw = {}
-    raw_rem_pct = cw.get("remaining_percentage")
-    rem_pct = float(raw_rem_pct) if raw_rem_pct is not None else 100.0
-    cc      = context_color(rem_pct)
-    ctx_display = f"{cc}Context {rem_pct:.0f}% left{RESET}"
-
-    # 4. Session token totals
-    in_t    = int(cw.get("total_input_tokens") or 0)
-    out_t   = int(cw.get("total_output_tokens") or 0)
-    total_t = in_t + out_t
-    tokens_display = (
-        f"{GRAY}↑{format_tokens(in_t)} ↓{format_tokens(out_t)}"
-        f"  {WHITE}{format_tokens(total_t)} tok{RESET}"
-    )
-
-    # 5. Quota for the active model (5h & weekly from CLI payload, fallback to cache)
-    quota = load_quota_for_model(raw_name, data, model_id=model_id)
-    if quota.get("disabled"):
-        quota_display = f"{GRAY}⬡ Quota: disabled{RESET}"
-    elif quota.get("stale"):
-        reason = quota.get("reason", "stale")
-        quota_display = f"{GRAY}⬡ Quota: sync /usage ({reason}){RESET}"
-    elif quota.get("5h") or quota.get("weekly"):
-        parts = []
-        if quota.get("5h"):
-            parts.append(format_quota_window("⬡ 5h", quota["5h"]))
-        if quota.get("weekly"):
-            label = "Wk" if parts else "⬡ Wk"
-            parts.append(format_quota_window(label, quota["weekly"]))
-        quota_display = f" {GRAY}·{RESET} ".join(parts)
-    elif "remaining_percentage" in quota:
-        quota_pct = float(quota["remaining_percentage"])
-        qc = quota_color(quota_pct)
-        reset_in = quota.get("refreshes_in") or ""
-        reset_display = f"{GRAY} · reset {reset_in}{RESET}" if reset_in else ""
-        quota_display = f"{qc}⬡ Quota: {quota_pct:.0f}%{RESET}{reset_display}"
-    else:
-        quota_display = f"{GRAY}⬡ Quota: sync /usage{RESET}"
-
-    # 6. Working directory
-    cwd_raw = data.get("cwd") or os.getcwd()
-    cwd  = cwd_raw
+def display_path(path: str, width: int) -> str:
     home = os.path.expanduser("~")
-    if cwd.startswith(home):
-        cwd = "~" + cwd[len(home):]
+    normalized = os.path.normcase(os.path.normpath(path))
+    base = os.path.normcase(os.path.normpath(home))
+    if normalized == base:
+        path = "~"
+    elif normalized.startswith(base.rstrip(os.sep) + os.sep):
+        path = os.path.join("~", os.path.relpath(path, home))
+    if width < 80 and visible_length(path) > 28:
+        parts = path.split(os.sep)
+        if len(parts) > 3:
+            path = os.sep.join([parts[0], "…", *parts[-2:]])
+    return path
 
-    term_width = get_terminal_width(data)
-    if term_width < 80 and len(cwd) > 28:
-        cwd = shorten_path(cwd, 24)
 
-    path_display = f"{GREEN}{cwd}{RESET}"
+def quota_segment(quota: dict) -> str:
+    if quota.get("disabled"):
+        return f"{GRAY}⬡ Quota: disabled{RESET}"
+    parts = []
+    for key, title in (("5h", "5h"), ("weekly", "Wk")):
+        if quota.get(key):
+            parts.append(format_quota_window(("" if parts else "⬡ ") + title, quota[key]))
+    if parts:
+        return f" {GRAY}·{RESET} ".join(parts)
+    if "remaining_percentage" in quota:
+        return format_quota_window("⬡ Quota", quota)
+    return ""
 
-    # 7. Git branch status
-    git_display = get_git_info(cwd_raw)
 
-    # 8. Sandbox badge
+STATE_COLORS = {
+    "working": CYAN, "thinking": CYAN, "tool_use": CYAN, "reviewing": LIGHT_ORANGE,
+    "waiting": LIGHT_ORANGE, "idle": GRAY, "authenticating": YELLOW,
+    "initializing": GRAY, "error": RED,
+}
+
+
+def count(value) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
+def render(data: dict, elapsed_seconds: int = 0) -> str:
+    width = get_terminal_width(data)
+    segments = []
+    if data.get("tool_confirmation_pending") is True:
+        # On extremely small terminals give the alert its own wrapped rows.
+        alert = "Confirm tool"
+        for i in range(0, len(alert), width):
+            segments.append(f"{LIGHT_ORANGE}{BOLD}{alert[i:i + width]}{RESET}")
+    model = data.get("model")
+    model_id = effort = ""
+    if isinstance(model, dict):
+        model_id = label(model.get("id"))
+        name = label(model.get("display_name")) or label(model.get("displayName")) or model_id
+        effort = label(model.get("effort"))
+    else:
+        name = label(model)
+    title = name or "AGY"
+    if effort and not re.search(r"(?<!\w)" + re.escape(effort) + r"(?!\w)", title, re.I):
+        title += f" ({effort})"
+    segments.append(f"{YELLOW}{BOLD}{title}{RESET}")
+    state = label(data.get("agent_state")) or "idle"
+    segments.append(f"{STATE_COLORS.get(state, WHITE)}{state.replace('_', ' ').capitalize()}{RESET}")
+    vim = data.get("vim")
+    segments.extend([label(data.get("cycle_mode")), label(vim.get("mode")) if isinstance(vim, dict) else ""])
+
+    path = label(data.get("cwd"))
+    if path:
+        segments.append(f"{GREEN}{display_path(path, width)}{RESET}")
+    vcs = data.get("vcs")
+    if isinstance(vcs, dict):
+        ref = label(vcs.get("branch")) or label(vcs.get("type"))
+        if ref:
+            dirty = f"{YELLOW}*{RESET}" if vcs.get("dirty") is True else ""
+            segments.append(f"{MAGENTA} {ref}{RESET}{dirty}")
     sandbox = data.get("sandbox")
-    sandbox_enabled = bool(sandbox.get("enabled", False)) if isinstance(sandbox, dict) else False
-    sandbox_str = f" {ORANGE}[sandbox]{RESET}" if sandbox_enabled else ""
+    if isinstance(sandbox, dict) and sandbox.get("enabled") is True:
+        segments.append(f"{ORANGE}[sandbox]{RESET}")
 
-    # ── Assemble segments ──────────────────────────────────────────────────────
-    segments = [
-        model_display,
-        state_display,
-        ctx_display,
-        f"{path_display}{sandbox_str}",
-    ]
-    if git_display:
-        segments.append(git_display)
-    segments.extend([
-        quota_display,
-        tokens_display,
-    ])
+    cw = data.get("context_window")
+    cw = cw if isinstance(cw, dict) else {}
+    pct = number(cw.get("remaining_percentage"))
+    if pct is not None and 0 <= pct <= 100:
+        segments.append(f"{context_color(pct)}Context {pct:.0f}% left{RESET}")
+    if name:
+        segments.append(quota_segment(load_quota_for_model(name, data, model_id, elapsed_seconds)))
 
-    # ── Responsive Line Packing ────────────────────────────────────────────────
-    sep_vis_len = visible_length(SEP)
-    total_single_line_len = sum(visible_length(s) for s in segments) + sep_vis_len * (len(segments) - 1)
+    agents = data.get("subagents")
+    running = 0
+    if isinstance(agents, list):
+        running = sum(isinstance(a, dict) and a.get("status") == "running" for a in agents)
+    tasks = count(data.get("task_count"))
+    activity = []
+    if running:
+        activity.append(f"Agents {running}")
+    if tasks:
+        activity.append(f"Tasks {tasks}")
+    segments.append(" · ".join(activity))
+    inputs, outputs = (cw.get(key) for key in ("total_input_tokens", "total_output_tokens"))
+    if any(type(n) is int and n >= 0 for n in (inputs, outputs)):
+        total = format_tokens(count(inputs) + count(outputs))
+        detail = ""
+        if width >= 80:
+            detail = " ".join(
+                symbol + format_tokens(value) for symbol, value in (("↑", inputs), ("↓", outputs))
+                if type(value) is int and value >= 0
+            ) + "  "
+        segments.append(f"{GRAY}{detail}{total} tok{RESET}")
 
-    if total_single_line_len <= term_width:
-        return SEP.join(segments)
+    rows = []
+    row = ""
+    for segment in filter(None, segments):
+        segment = fit(segment, width)
+        if row and visible_length(row + SEP + segment) > width:
+            rows.append(row)
+            row = ""
+        row = row + SEP + segment if row else segment
 
-    rows: list[str] = []
-    current_row: list[str] = []
-    current_row_len = 0
-
-    for seg in segments:
-        seg_len = visible_length(seg)
-        if not current_row:
-            current_row.append(seg)
-            current_row_len = seg_len
-        else:
-            if current_row_len + sep_vis_len + seg_len <= term_width:
-                current_row.append(seg)
-                current_row_len += sep_vis_len + seg_len
-            else:
-                rows.append(SEP.join(current_row))
-                current_row = [seg]
-                current_row_len = seg_len
-
-    if current_row:
-        rows.append(SEP.join(current_row))
-
-    return "\n".join(rows)
-
-
-# ── Main loop ──────────────────────────────────────────────────────────────────
-def windows_chunks(stream, timeout=1.0):
-    """Yield UTF-8 input, or None after an idle interval, for Windows pipes."""
-    chunks = queue.Queue(maxsize=16)
-
-    def read():
-        decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
-        try:
-            while raw := stream.read1(8192):
-                if chunk := decoder.decode(raw):
-                    chunks.put(chunk)
-            if tail := decoder.decode(b"", final=True):
-                chunks.put(tail)
-        except OSError:
-            pass
-        finally:
-            chunks.put("")
-
-    threading.Thread(target=read, daemon=True).start()
-    while True:
-        try:
-            chunk = chunks.get(timeout=timeout)
-        except queue.Empty:
-            yield None
-            continue
-        if not chunk:
-            return
-        yield chunk
+    if width >= 100:
+        artifacts = count(data.get("artifact_count"))
+        cost = data.get("cost")
+        usd = number(cost.get("total_usd")) if isinstance(cost, dict) else None
+        tails = (f"Artifacts {artifacts}" if artifacts else "",
+                 f"≈${usd:.2f}" if usd is not None and usd >= 0 else "")
+        for tail in tails:
+            if tail and visible_length(row + SEP + tail) <= width:
+                row += SEP + tail
+    return "\n".join([*rows, row])
 
 
-def run_windows(stream):
+def run(stream):
+    utf8 = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
     decoder = json.JSONDecoder()
     buffer = ""
-    last_data = None
-    last_redraw = 0.0
+    interval = number(os.environ.get("AGY_STATUS_REFRESH_SECONDS", "10"))
+    if interval is None or not 0 < interval <= threading.TIMEOUT_MAX:
+        interval = 10
 
-    for chunk in windows_chunks(stream):
-        if chunk is not None:
-            buffer = (buffer + chunk).lstrip()
-            while buffer:
-                try:
-                    data, end = decoder.raw_decode(buffer)
-                except json.JSONDecodeError:
-                    break
-                buffer = buffer[end:].lstrip()
-                if isinstance(data, dict) and "model" in data:
-                    # Preserve the summary used by the /usage fallback, not raw payloads.
-                    write_status_state(data)
-                    last_data = data
-                    print(render(data), flush=True)
-                    last_redraw = time.monotonic()
-        elif last_data and time.monotonic() - last_redraw >= 10.0:
-            print(render(last_data), flush=True)
-            last_redraw = time.monotonic()
+    # Windows anonymous pipes cannot be polled with select. A bounded queue
+    # lets both platforms wake immediately on either input or EOF.
+    chunks = queue.Queue(maxsize=8)
 
-
-def main():
-    decoder = json.JSONDecoder()
-    buffer  = ""
-    last_data = None
-    last_redraw_time = 0.0
-
-    while True:
+    def read_chunks():
         try:
-            # Use select to wait for input with a timeout of 1 second
-            r, _, _ = select.select([sys.stdin], [], [], 1.0)
-            
-            if r:
-                chunk = sys.stdin.read(1)
-                if not chunk:
-                    break
-                buffer += chunk
+            while chunk := stream.read1(8192):
+                chunks.put(chunk)
+        except (OSError, ValueError) as exc:
+            chunks.put(exc)
+        else:
+            chunks.put(b"")
 
-                if chunk == "}":
-                    while buffer:
-                        stripped = buffer.lstrip()
-                        if not stripped:
-                            buffer = ""
-                            break
-                        try:
-                            data, idx = decoder.raw_decode(stripped)
-                            buffer = stripped[idx:]
-                            if isinstance(data, dict):
-                                write_debug_payload(data)
-                                if "model" in data:
-                                    write_status_state(data)
-                                    last_data = data
-                                    print(render(last_data), flush=True)
-                                    last_redraw_time = time.time()
-                        except json.JSONDecodeError:
-                            break
-            
-            elif last_data:
-                now = time.time()
-                if now - last_redraw_time >= 10.0:
-                    print(render(last_data), flush=True)
-                    last_redraw_time = now
-
-        except EOFError:
-            break
-        except Exception:
-            time.sleep(0.05)
+    threading.Thread(target=read_chunks, daemon=True).start()
+    last_data = None
+    received_at = next_refresh = 0.0
+    while True:
+        timeout = None if last_data is None else max(0, next_refresh - time.monotonic())
+        try:
+            raw = chunks.get(timeout=timeout)
+        except queue.Empty:
+            print(render(last_data, int(time.monotonic() - received_at)), flush=True)
+            next_refresh = time.monotonic() + interval
+            continue
+        if isinstance(raw, Exception):
+            raise raw
+        buffer = (buffer + utf8.decode(raw, final=not raw)).lstrip()
+        while buffer:
+            try:
+                data, end = decoder.raw_decode(buffer)
+            except (ValueError, RecursionError):
+                break
+            buffer = buffer[end:].lstrip()
+            if isinstance(data, dict):
+                try:
+                    save_state(data)
+                except OSError:
+                    pass  # A read-only home must still allow rendering.
+                if os.environ.get("AGY_STATUS_DEBUG") == "1":
+                    try:
+                        write_json_atomic(STATUS_DEBUG_FILE, data)
+                    except OSError:
+                        pass
+                last_data = data
+                received_at = time.monotonic()
+                print(render(data), flush=True)
+                next_refresh = received_at + interval
+        if not raw:
+            return
 
 
 if __name__ == "__main__":
-    if os.name == "nt":
-        sys.stdout.reconfigure(encoding="utf-8")
-        run_windows(sys.stdin.buffer)
-    else:
-        main()
+    sys.stdout.reconfigure(encoding="utf-8")
+    run(sys.stdin.buffer)

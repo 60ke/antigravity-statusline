@@ -5,24 +5,16 @@ Usage:
   pbpaste | python3 agy-quota-cache.py
   python3 agy-quota-cache.py usage-output.txt
 """
-import json
-import os
+import argparse
 import re
 import sys
 import time
+from pathlib import Path
 
-CACHE_FILE = os.environ.get(
-    "AGY_QUOTA_CACHE",
-    os.path.expanduser("~/.antigravity/quota-cache.json"),
+from status import (
+    QUOTA_CACHE_FILE, STATUS_STATE_FILE, normalize_model_name, quota_scope,
+    SNAPSHOT_VERSION, read_json_file, write_json_atomic,
 )
-STATUS_STATE_FILE = os.environ.get(
-    "AGY_STATUS_STATE",
-    os.path.expanduser("~/.antigravity/status-state.json"),
-)
-
-
-def normalize_model_name(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
 
 def parse_usage(text: str) -> dict:
@@ -66,60 +58,30 @@ def parse_usage(text: str) -> dict:
     return models
 
 
-def load_existing_cache() -> dict:
-    try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as f:
-            cache = json.load(f)
-    except Exception:
-        return {}
-    models = cache.get("models", {})
-    return models if isinstance(models, dict) else {}
-
-
-def load_status_scope() -> dict:
-    try:
-        with open(STATUS_STATE_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
-    except Exception:
-        state = {}
-
-    return {
-        "email": state.get("email") or "",
-        "plan_tier": state.get("plan_tier") or "",
-    }
-
-
 def main() -> int:
-    if len(sys.argv) > 1:
-        with open(sys.argv[1], "r", encoding="utf-8") as f:
-            text = f.read()
-    else:
-        text = sys.stdin.read()
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", nargs="?", type=Path)
+    parser.add_argument("--email", help="account that produced the copied /usage output")
+    parser.add_argument("--plan", help="subscription plan for that account")
+    args = parser.parse_args()
+    text = args.file.read_text(encoding="utf-8-sig") if args.file else sys.stdin.read().lstrip("\ufeff")
     models = parse_usage(text)
     if not models:
         print("No /usage model quota rows found.", file=sys.stderr)
         return 1
-
-    merged_models = load_existing_cache()
-    merged_models.update(models)
-
-    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "timestamp": time.time(),
-                "scope": load_status_scope(),
-                "models": merged_models,
-            },
-            f,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-        f.write("\n")
-
-    print(f"Cached {len(models)} updated model quota entries to {CACHE_FILE}")
+    scope = quota_scope(read_json_file(STATUS_STATE_FILE))
+    if args.email is not None:
+        if scope["email"].casefold() != args.email.strip().casefold():
+            scope["plan_tier"] = ""
+        scope["email"] = args.email.strip()
+    if args.plan is not None:
+        scope["plan_tier"] = args.plan.strip()
+    if not scope["email"]:
+        parser.error("Use --email to identify the account for this snapshot.")
+    write_json_atomic(QUOTA_CACHE_FILE, {
+        "snapshot_version": SNAPSHOT_VERSION, "timestamp": time.time(), "scope": scope, "models": models,
+    })
+    print(f"Cached {len(models)} model quota entries to {QUOTA_CACHE_FILE}")
     return 0
 
 
